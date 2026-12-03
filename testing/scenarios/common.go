@@ -26,6 +26,7 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/units"
 	core "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/transport/internet/reality"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -124,6 +125,25 @@ func inspectStartupConfig(config *core.Config) (expectsStartedLog bool, needsSet
 	}
 	if !expectsStartedLog {
 		needsSettle = true
+	}
+	realityType := serial.GetMessageType(&reality.Config{})
+	for _, inbound := range config.Inbound {
+		if inbound == nil || inbound.ReceiverSettings == nil {
+			continue
+		}
+		inst, err := inbound.ReceiverSettings.GetInstance()
+		if err != nil {
+			continue
+		}
+		receiver, ok := inst.(*proxyman.ReceiverConfig)
+		if !ok || receiver.StreamSettings == nil {
+			continue
+		}
+		// REALITY servers probe post-handshake target records asynchronously for 5s;
+		// settling after startup keeps the first client 5s wait from waking early.
+		if receiver.StreamSettings.SecurityType == realityType {
+			needsSettle = true
+		}
 	}
 	return expectsStartedLog, needsSettle
 }
