@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
+	applog "github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/app/proxyman"
+	"github.com/xtls/xray-core/app/reverse"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
@@ -57,27 +59,92 @@ func readFrom2(conn net.Conn, timeout time.Duration, length int) ([]byte, error)
 	return b[:n], nil
 }
 
-func InitializeServerConfigs(configs ...*core.Config) ([]*exec.Cmd, error) {
-	servers := make([]*exec.Cmd, 0, 10)
+const serverStartTimeout = 30 * time.Second
 
-	for _, config := range configs {
-		server, err := InitializeServerConfig(config)
-		if err != nil {
-			CloseAllServers(servers)
-			return nil, err
-		}
-		servers = append(servers, server)
-	}
+var serverDone sync.Map
 
-	time.Sleep(time.Second * 2)
-
-	return servers, nil
+type startupReadyWriter struct {
+	out     io.Writer
+	marker  []byte
+	mu      sync.Mutex
+	pending []byte
+	ready   chan struct{}
+	done    bool
 }
 
-func InitializeServerConfig(config *core.Config) (*exec.Cmd, error) {
+func newStartupReadyWriter(out io.Writer, marker []byte) *startupReadyWriter {
+	if out == nil {
+		out = io.Discard
+	}
+	return &startupReadyWriter{
+		out:    out,
+		marker: marker,
+		ready:  make(chan struct{}),
+	}
+}
+
+func (w *startupReadyWriter) Write(p []byte) (int, error) {
+	n, err := w.out.Write(p)
+	w.mu.Lock()
+	if !w.done {
+		w.pending = append(w.pending, p[:n]...)
+		if bytes.Contains(w.pending, w.marker) {
+			w.done = true
+			w.pending = nil
+			close(w.ready)
+		} else if keep := len(w.marker) - 1; len(w.pending) > keep {
+			w.pending = append(w.pending[:0], w.pending[len(w.pending)-keep:]...)
+		}
+	}
+	w.mu.Unlock()
+	return n, err
+}
+
+func inspectStartupConfig(config *core.Config) (expectsStartedLog bool, needsSettle bool) {
+	expectsStartedLog = true
+	logType := serial.GetMessageType(&applog.Config{})
+	reverseType := serial.GetMessageType(&reverse.Config{})
+	for _, app := range config.App {
+		switch app.Type {
+		case logType:
+			inst, err := app.GetInstance()
+			if err != nil {
+				continue
+			}
+			cfg, ok := inst.(*applog.Config)
+			if !ok {
+				continue
+			}
+			if cfg.ErrorLogType != applog.LogType_Console || cfg.ErrorLogLevel < log.Severity_Warning {
+				expectsStartedLog = false
+			}
+		case reverseType:
+			needsSettle = true
+		}
+	}
+	if !expectsStartedLog {
+		needsSettle = true
+	}
+	return expectsStartedLog, needsSettle
+}
+
+type startedServer struct {
+	cmd         *exec.Cmd
+	readyWriter *startupReadyWriter
+	doneCh      chan error
+	needsSettle bool
+}
+
+func startServerConfig(config *core.Config) (*startedServer, error) {
 	err := BuildXray()
 	if err != nil {
 		return nil, err
+	}
+
+	expectsStartedLog, needsSettle := inspectStartupConfig(config)
+	marker := []byte("Xray " + core.Version() + " started")
+	if !expectsStartedLog {
+		marker = []byte("A unified platform for anti-censorship.")
 	}
 
 	config = withDefaultApps(config)
@@ -86,12 +153,101 @@ func InitializeServerConfig(config *core.Config) (*exec.Cmd, error) {
 		return nil, err
 	}
 	proc := RunXrayProtobuf(configBytes)
+	rw := newStartupReadyWriter(proc.Stdout, marker)
+	proc.Stdout = rw
 
 	if err := proc.Start(); err != nil {
 		return nil, err
 	}
 
-	return proc, nil
+	// Reap the process in one place so CloseServer and startup readiness never double-Wait.
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- proc.Wait()
+		close(doneCh)
+	}()
+	serverDone.Store(proc, doneCh)
+
+	return &startedServer{
+		cmd:         proc,
+		readyWriter: rw,
+		doneCh:      doneCh,
+		needsSettle: needsSettle,
+	}, nil
+}
+
+func waitServerReady(s *startedServer, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-s.readyWriter.ready:
+		return nil
+	case err := <-s.doneCh:
+		if err != nil {
+			return errors.New("xray server exited before becoming ready").Base(err)
+		}
+		return errors.New("xray server exited before becoming ready")
+	case <-timer.C:
+		return errors.New("timed out waiting for xray server to become ready")
+	}
+}
+
+func waitServerExit(server *exec.Cmd) {
+	if ch, ok := serverDone.LoadAndDelete(server); ok {
+		<-ch.(chan error)
+		return
+	}
+	if server.Process != nil {
+		server.Process.Wait()
+	}
+}
+
+func InitializeServerConfigs(configs ...*core.Config) ([]*exec.Cmd, error) {
+	servers := make([]*exec.Cmd, 0, len(configs))
+	started := make([]*startedServer, 0, len(configs))
+	needsSettle := false
+
+	for _, config := range configs {
+		s, err := startServerConfig(config)
+		if err != nil {
+			CloseAllServers(servers)
+			return nil, err
+		}
+		servers = append(servers, s.cmd)
+		started = append(started, s)
+		if s.needsSettle {
+			needsSettle = true
+		}
+	}
+
+	for _, s := range started {
+		if err := waitServerReady(s, serverStartTimeout); err != nil {
+			CloseAllServers(servers)
+			return nil, err
+		}
+	}
+
+	if needsSettle {
+		time.Sleep(time.Second * 2)
+	}
+
+	return servers, nil
+}
+
+func InitializeServerConfig(config *core.Config) (*exec.Cmd, error) {
+	s, err := startServerConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	if err := waitServerReady(s, serverStartTimeout); err != nil {
+		CloseServer(s.cmd)
+		return nil, err
+	}
+	if s.needsSettle {
+		time.Sleep(time.Second * 2)
+	}
+
+	return s.cmd, nil
 }
 
 var (
@@ -131,6 +287,9 @@ func CloseAllServers(servers []*exec.Cmd) {
 		Content:  "Closing all servers.",
 	})
 	for _, server := range servers {
+		if server == nil || server.Process == nil {
+			continue
+		}
 		if runtime.GOOS == "windows" {
 			server.Process.Kill()
 		} else {
@@ -138,7 +297,10 @@ func CloseAllServers(servers []*exec.Cmd) {
 		}
 	}
 	for _, server := range servers {
-		server.Process.Wait()
+		if server == nil {
+			continue
+		}
+		waitServerExit(server)
 	}
 	log.Record(&log.GeneralMessage{
 		Severity: log.Severity_Info,
@@ -147,16 +309,21 @@ func CloseAllServers(servers []*exec.Cmd) {
 }
 
 func CloseServer(server *exec.Cmd) {
+	if server == nil {
+		return
+	}
 	log.Record(&log.GeneralMessage{
 		Severity: log.Severity_Info,
 		Content:  "Closing server.",
 	})
-	if runtime.GOOS == "windows" {
-		server.Process.Kill()
-	} else {
-		server.Process.Signal(syscall.SIGTERM)
+	if server.Process != nil {
+		if runtime.GOOS == "windows" {
+			server.Process.Kill()
+		} else {
+			server.Process.Signal(syscall.SIGTERM)
+		}
 	}
-	server.Process.Wait()
+	waitServerExit(server)
 	log.Record(&log.GeneralMessage{
 		Severity: log.Severity_Info,
 		Content:  "Server closed.",
