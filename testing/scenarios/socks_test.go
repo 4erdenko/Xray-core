@@ -186,6 +186,8 @@ func TestSocksBridageUDP(t *testing.T) {
 
 	retry := 1
 	serverPort := tcp.PickPort()
+	// Pick an OS-assigned UDP port instead of serverPort+1 to avoid Windows excluded UDP ranges.
+	dokodemoPort := udp.PickPort()
 	for {
 		serverConfig := &core.Config{
 			Inbound: []*core.InboundHandlerConfig{
@@ -205,7 +207,7 @@ func TestSocksBridageUDP(t *testing.T) {
 				},
 				{
 					ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
-						PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(serverPort + 1)}},
+						PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(dokodemoPort)}},
 						Listen:   net.NewIPOrDomain(net.LocalHostIP),
 					}),
 					ProxySettings: serial.ToTypedMessage(&dokodemo.Config{
@@ -223,7 +225,7 @@ func TestSocksBridageUDP(t *testing.T) {
 		}
 
 		server, _ := InitializeServerConfig(serverConfig)
-		if server != nil && WaitConnAvailableWithTest(t, testUDPConn(serverPort+1, 1024, time.Second*2)) {
+		if server != nil && WaitConnAvailableWithTest(t, testUDPConn(dokodemoPort, 1024, time.Second*2)) {
 			defer CloseServer(server)
 			break
 		}
@@ -235,6 +237,7 @@ func TestSocksBridageUDP(t *testing.T) {
 			t.Fatal("All attempts failed to start server")
 		}
 		serverPort = tcp.PickPort()
+		dokodemoPort = udp.PickPort()
 	}
 
 	clientPort := udp.PickPort()
@@ -289,6 +292,8 @@ func TestSocksBridageUDPWithRouting(t *testing.T) {
 
 	retry := 1
 	serverPort := tcp.PickPort()
+	// Pick an OS-assigned UDP port instead of serverPort+1 to avoid Windows excluded UDP ranges.
+	dokodemoPort := udp.PickPort()
 	for {
 		serverConfig := &core.Config{
 			App: []*serial.TypedMessage{
@@ -319,7 +324,7 @@ func TestSocksBridageUDPWithRouting(t *testing.T) {
 				{
 					Tag: "dokodemo",
 					ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
-						PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(serverPort + 1)}},
+						PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(dokodemoPort)}},
 						Listen:   net.NewIPOrDomain(net.LocalHostIP),
 					}),
 					ProxySettings: serial.ToTypedMessage(&dokodemo.Config{
@@ -341,7 +346,7 @@ func TestSocksBridageUDPWithRouting(t *testing.T) {
 		}
 
 		server, _ := InitializeServerConfig(serverConfig)
-		if server != nil && WaitConnAvailableWithTest(t, testUDPConn(serverPort+1, 1024, time.Second*2)) {
+		if server != nil && WaitConnAvailableWithTest(t, testUDPConn(dokodemoPort, 1024, time.Second*2)) {
 			defer CloseServer(server)
 			break
 		}
@@ -353,6 +358,7 @@ func TestSocksBridageUDPWithRouting(t *testing.T) {
 			t.Fatal("All attempts failed to start server")
 		}
 		serverPort = tcp.PickPort()
+		dokodemoPort = udp.PickPort()
 	}
 
 	clientPort := udp.PickPort()
